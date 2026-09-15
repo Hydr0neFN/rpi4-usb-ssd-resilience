@@ -21,7 +21,8 @@ case "$CURROOT" in
   *) echo "REFUSING: root is $CURROOT, expected the SD card. Are you running from the SSD fallback?"; exit 1;;
 esac
 mountpoint -q "$DEST" || { echo "REFUSING: $DEST is not mounted (SSD absent?)"; exit 1; }
-findmnt -n -o SOURCE "$DEST" | grep -q sda1 || { echo "REFUSING: $DEST is not sda1"; exit 1; }
+SSD_PART=$(/usr/local/sbin/ssd-dev.sh part) || { echo "REFUSING: cannot resolve the SSD partition"; exit 1; }
+[ "$(findmnt -n -o SOURCE "$DEST")" = "$SSD_PART" ] || { echo "REFUSING: $DEST is not the SSD ($SSD_PART)"; exit 1; }
 [ -e /run/initramfs/degraded-boot ] && exit 1
 
 /usr/local/sbin/io-health.sh
@@ -35,6 +36,23 @@ for sf in /etc/passwd /etc/fstab /usr/bin/dockerd /boot/firmware/cmdline.txt /us
 done
 
 exec > /root/root-backup.log 2>&1
+
+# ssd-recover.timer fires every 60 s and, when it finds a stale mount, stops qbittorrent
+# and does `umount -l /mnt/ssd`. If that lands mid-rsync the destination silently stops
+# being a mountpoint and rsync keeps writing -- into /mnt/ssd on the 20G SD-card root,
+# which it will fill. rsync's -x guards the SOURCE traversal, not the destination.
+#
+# Hold ssd-recover's OWN lock for the whole run. It takes that lock with `flock -n`, so it
+# skips its cycle instead of fighting us. The fd stays open until this script exits, which
+# releases it -- including on failure, so a genuinely dropped disk gets recovered as soon
+# as the rsync dies.
+exec 8>/run/ssd-recover.lock
+if ! flock -w 300 8; then
+  echo "REFUSING: ssd-recover holds its lock for >300s - the disk is already in trouble."
+  logger -t root-backup "REFUSING: ssd-recover lock busy"
+  [ -x /usr/local/sbin/ha-alert.sh ] && /usr/local/sbin/ha-alert.sh "Weekly root backup REFUSED: ssd-recover busy"
+  exit 1
+fi
 
 touch /run/sd-clone.active   # ha-core-watchdog.sh stands down on this flag
 APPS_STATE=/run/sd-clone.apps
@@ -70,13 +88,30 @@ systemctl stop docker docker.socket
 echo "=== rsync start $(date) ==="
 # --delete is dangerous here: the destination also holds 73G of live bulk data.
 # /var/lib/qbt MUST stay excluded, and rsync protects excluded paths from --delete.
-rsync -aHAXx --delete --info=stats1 \
+#
+# /live is the same hazard in a second place. Since 2026-08-29 the SSD also hosts
+# LIVE data with no counterpart under / -- /mnt/ssd/live/{ha-db,podman-uosserver,
+# price-tracker-data}, bind-mounted into the running system. rsync matches excludes
+# against the DESTINATION tree too, so excluding /live is what stops --delete from
+# erasing the running HA recorder DB and the UniFi container graph. Anything that
+# lives only on the SSD goes under /mnt/ssd/live/ so this one rule keeps covering it.
+ionice -c3 nice -n 10 rsync -aHAXx --delete --info=stats1 \
   --exclude=/proc/* --exclude=/sys/* --exclude=/dev/* --exclude=/run/* \
   --exclude=/tmp/* --exclude=/mnt/* --exclude=/media/* --exclude=/lost+found \
   --exclude=/var/lib/qbt --exclude=/var/lib/qbt/** \
+  --exclude=/live --exclude=/live/** \
   / "$DEST"/
 RS=$?
 echo "=== rsync exit=$RS $(date) ==="
+
+# Belt to the lock's braces: prove the destination was still the SSD the whole way through.
+# If the mount vanished mid-copy, part of this backup landed on the SD card instead.
+if ! mountpoint -q "$DEST"; then
+  echo "FATAL: $DEST stopped being a mountpoint during rsync - some of this backup went to the SD card."
+  logger -t root-backup "FATAL: $DEST unmounted mid-rsync"
+  [ -x /usr/local/sbin/ha-alert.sh ] && /usr/local/sbin/ha-alert.sh "Root backup FATAL: /mnt/ssd unmounted mid-rsync, check SD free space"
+  exit 1
+fi
 
 echo "=== bulk data untouched? ==="
 echo "  /mnt/ssd/var/lib/qbt = $(du -sh $DEST/var/lib/qbt 2>/dev/null | cut -f1)"
@@ -85,12 +120,22 @@ systemctl start docker
 systemctl start hassio-supervisor
 
 echo "=== fstab on the SSD copy -> standalone bootable root ==="
-SSD_PARTUUID=$(blkid -s PARTUUID -o value /dev/sda1)
+SSD_PARTUUID=$(blkid -s PARTUUID -o value "$(/usr/local/sbin/ssd-dev.sh part)")
 grep -vE "^[^#[:space:]]+[[:space:]]+/[[:space:]]" "$DEST/etc/fstab" > "$DEST/etc/fstab.new"
 sed -i '\|/mnt/ssd|d;\|/var/lib/qbt|d;/swapfile/d' "$DEST/etc/fstab.new"
 echo "PARTUUID=$SSD_PARTUUID  /  ext4  defaults,noatime  0  1" >> "$DEST/etc/fstab.new"
+# The live bind mounts have to survive a fallback boot too. On this running system they
+# read /mnt/ssd/live/... ; once sda1 IS the root those same directories are /live/... .
+# The sed above strips the /mnt/ssd forms, so re-emit them in fallback form here. Without
+# this a rescue boot silently runs HA, UniFi and price-tracker on empty directories and
+# starts writing a second, divergent copy of their state.
+{
+  echo "/live/ha-db              /var/lib/homeassistant/homeassistant/ha-db  none  bind,nofail  0  0"
+  echo "/live/podman-uosserver   /home/uosserver/.local/share/containers     none  bind,nofail  0  0"
+  echo "/live/price-tracker-data /opt/price-tracker/data                     none  bind,nofail  0  0"
+} >> "$DEST/etc/fstab.new"
 mv "$DEST/etc/fstab.new" "$DEST/etc/fstab"
-mkdir -p "$DEST/mnt/ssd" "$DEST/var/lib/qbt"
+mkdir -p "$DEST/mnt/ssd" "$DEST/var/lib/qbt" "$DEST/var/lib/homeassistant/homeassistant/ha-db" "$DEST/home/uosserver/.local/share/containers" "$DEST/opt/price-tracker/data"
 chmod 1777 "$DEST/tmp" 2>/dev/null
 grep -v '^#' "$DEST/etc/fstab"
 

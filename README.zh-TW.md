@@ -236,6 +236,96 @@ USBIF="$(basename "$USBDEV"):1.0"      # for the usb-storage unbind/bind
 
 卡死的警報比沒有警報更糟糕，因為它看起來就像個正常的警報。由此總結出兩條鐵律：在一台健康訊號取決於 `systemctl --failed` 的主機上執行任何 `apt install` 之後，轉身離開前務必先檢查一次 `systemctl --failed`；而且絕不要用「忽略清單（ignore-list）」來解決這類問題，因為不斷膨脹的忽略清單，正是死人開關（dead-man switch）默默失去意義的典型過程。把不會動的東西直接 disable 掉就好——命令列上的 `smartctl` 完全不受影響，而它也是這些腳本唯一會用到的 SMART 路徑。
 
+## 續集：寫死的不是 port，是裝置名稱（2026-09-15）
+
+上面那一節慶幸自己在換插孔之前就把 `2-1` 改成動態解析。同一個 bug 還有第二個面向，而這次沒有被提早抓到——它讓服務降級了五個小時。
+
+一次單純的 link drop。硬碟三秒後就回來了，健康得很：SMART reallocated 0、pending 0、uncorrectable 0，ext4 replay 完 journal 後 `e2fsck -p` 判定 clean。但它**回來時換了名字**。
+
+```
+斷線瞬間 filesystem 還掛著 → 垂死的裝置仍佔著 sd index
+                            → 重新列舉時 kernel 只好發下一個字母
+   /dev/sda1  ──────────────────────────────────>  /dev/sdb1
+```
+
+`ssd-recover.sh` 第 16 行寫著 `DEV=/dev/sda1`。於是它找不到硬碟、判定硬碟死了，然後開始做它被設計來做的事：每 60 秒 deauthorize／reauthorize 一次 USB port。對一顆完全健康的硬碟。持續五小時。129 次 FAILED、1 次成功。而**那個 churn 本身又讓它無法 settle**——復原機制變成了故障本身，這是本文件第三次記錄到同一個模式。
+
+`fstab` 用 PARTUUID，所以掛載這一側從來沒問題。有問題的是每一支去問「硬碟在不在」的腳本。修法跟 `usbdev-rtl9210.sh` 完全同型，只是換一個維度：
+
+```bash
+# ssd-dev.sh — 解析這顆硬碟當下的 /dev 名稱，永遠不要假設是 sda
+#   ssd-dev.sh part  -> 分割區（掛載、dumpe2fs、e2fsck）
+#   ssd-dev.sh disk  -> 整顆碟（smartctl）
+PARTUUID=<你的 PARTUUID>
+BYID=/dev/disk/by-id/usb-Realtek_RTL9210B-CG_<serial>-0:0
+
+part=$(readlink -f "/dev/disk/by-partuuid/$PARTUUID" 2>/dev/null)
+[ -b "$part" ] || part=$(readlink -f "${BYID}-part1" 2>/dev/null)
+[ -b "$part" ] || part=$(blkid -c /dev/null -t "PARTUUID=$PARTUUID" -o device | head -1)
+```
+
+三層 fallback 有其道理：udev 的 symlink 在重新列舉後會落後一小段時間，而 `blkid` 不加 `-c /dev/null` 會讀到 `/etc/blkid.tab` 的快取，回傳一個上一輪才存在的裝置節點。
+
+全面盤查的結果：`ssd-recover.sh`、`ssd-report.sh`、`ssd-linkwatch.sh`、`ssd-soak.sh`、`root-backup.sh`，以及降級開機用來把 SSD 踢下匯流排的 `degraded-notify.service`——六處全都寫死了 `sda`。就跟當年的 port 路徑一樣，平時完全隱形。
+
+### 真正的損害不在硬碟，在「誰握著那個 mount」
+
+這次還暴露了第二個獨立的問題，而它跟裝置名稱無關：**復原腳本對自己的影響範圍認知過時了。**
+
+`ssd-recover.sh` 寫在「把熱資料搬上 SSD」之前，所以它只知道要重新 bind `/var/lib/qbt` 一個路徑。後來 fstab 多了三個 bind，它從來沒學會。於是就算硬碟回來了，資料也不在服務會去找的地方。
+
+而更麻煩的是，**在主機上重新掛載，救不回一個在斷線當下正握著那個 mount 的行程**：
+
+```
+docker（Home Assistant）
+  └─ bind 在 container 啟動時就解析完了
+     └─ 主機重新掛載後，container 內仍是一個死掉的 view
+        └─ recorder 無限迴圈：sqlite3.OperationalError: unable to open database file
+        └─ 解法：docker restart homeassistant
+
+rootless podman（UniFi OS Server）── 更麻煩
+  └─ pause process 釘住了自己的 mount namespace
+     └─ 新的 podman client 會「加入」那個還活著的 namespace
+        └─ /proc/<pid>/mountinfo:  8:1 … /dev/sda1 rw,shutdown   ← 死的
+           主機這時已經在  8:17 … /dev/sdb1 rw                    ← 活的
+        └─ 於是重啟 service 只會得到
+           faccessat …/libpod/bolt_state.db: input/output error
+```
+
+rootless podman 這條必須照順序拆：`systemctl stop` → `loginctl terminate-user` →
+`pkill -9 -u` → **`loginctl enable-linger`**（`terminate-user` 會把 lingering 的 user manager 一起拆掉，少了這步 podman 會改抱怨 *no systemd user session available*）→ `reset-failed` → `start`。另外殘留的 `pasta` 行程會一直佔著 port，不砍掉新的實例根本綁不上。
+
+### 別讓復原機制有無限的施力
+
+這次事件真正的教訓不是「名字會變」，而是**一個沒有退避（backoff）機制的復原階梯，會把一次性故障放大成持續性故障**。現在的行為：
+
+- 連續失敗 5 次之後，只有每 10 次中的 1 次會執行實體 escalation（`authorized` toggle／driver rebind）。便宜的 re-mount 檢查仍然每次都跑。
+- `alert()` 限流為 30 分鐘一則——一顆真的死掉的硬碟不該整晚每 60 秒推播一次。
+- 重啟相依服務限流為 10 分鐘一輪，否則一個因為自身原因起不來的服務會直接變成 restart storm。
+
+還有三個在一次 adversarial review 中才抓到的真缺陷，值得單獨列出來，因為它們都屬於「寫得出來、跑起來也不會報錯」的那一類：
+
+- **`flock` 必須在 log rotation 之前取得。** 原本的順序是先 `exec >> "$LOG"` 再輪替，而輪替用的是 `mv`——那會在 stdout 已經指向舊 inode 之後把它換掉，該次執行後面所有的紀錄全部寫進已經 unlink 的空間。事後查不到任何東西，而且完全不會報錯。
+- **`unbind`／`bind` 要走裝置自己的 `driver` symlink，不要寫死 `usb-storage`。** 這顆橋接器自從改用 UAS 之後就綁在 `uas` 上，於是那一步一直在往不存在的路徑寫入，靜默地什麼都沒做。
+- **找不到橋接器時，不要 fallback 到一個猜測的 port。** 原本寫的是 `|| echo /sys/bus/usb/devices/2-1`；那個插孔現在插著別的裝置，這個 fallback 唯一能做到的事，就是在救不回 SSD 的同時把一個無關的裝置踢下線。應該直接跳過 escalation。
+
+### 順帶把那句「警報會跟著機器陪葬」補完
+
+最後一節說過，機器自己發的警報會跟機器一起死。這次是那句話的溫和版本：`ha-alert.sh` 只走 Home Assistant，而 HA 就跑在這台機器上、資料庫就在這顆 SSD 上——它剛好是最有能力讓「回報它的警報」消音的那個故障。
+
+這次警報其實有送到（HA core 沒死，死的只有 recorder 的 DB bind）。但它用的是 `curl -s`，所以 401 跟成功送達長得一模一樣，而且沒有第二條路。現在改成兩條：
+
+```
+Path 1  curl -f → Home Assistant（推播＋通知）   只有 2xx 才算送達
+Path 2  只在 Path 1 沒有明確成功時才走
+        └─ heartbeat Worker 的 /fail endpoint → email（與這台機器無關的路徑）
+每一則都寫進 /var/lib/ha-alert.log：HA-OK │ HA-DOWN fell back │ UNDELIVERED
+```
+
+事後檢討絕不該建立在「通知有送出去」這個前提上，所以本機紀錄是無條件寫的。順帶一提，URL 帶著 `?token=`，`/fail` 後綴必須插在 **path** 而不是整串字串後面，否則 token 會被寫進 query value，每一次降級 ping 都會 403——這個 bug 在這個倉庫裡已經踩過一次了。
+
+最後，`heartbeat.sh` 補上了兩個它本來就該有的 fail 條件。它一直有把 `ssd=DOWN` 寫進 body，但那不觸發 `/fail`。這次會寄信純粹是因為復原 unit 剛好進了 failed 狀態——**如果它只是安靜地一直重試，body 會寫著 `ssd=DOWN`，而不會有任何人被通知。** 現在 `ssd=DOWN` 與任何一個 bind 沒掛上都各自觸發 `/fail`，開機後給 180 秒 grace 避免重開機誤報；body 另外帶上 `dev=`（當下的 `/dev` 節點）與 `binds=ok/total`，因為「有掛載」跟「資料在服務會去找的地方」是兩個不同的問題。
+
 ## 另外兩件值得抄走的事
 
 **沒實測驗證過的 watchdog 等於沒有 watchdog。** BCM2835 硬體 watchdog 上限是 15 秒（可以用 `cat /sys/class/watchdog/watchdog0/timeout` 驗證）。你要求 10 秒，systemd 會回報 15 秒；你要求 30 秒，硬體底層默默還是只給你 15 秒。請務必照真實的硬體上限規劃。

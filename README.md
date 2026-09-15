@@ -351,6 +351,146 @@ problem with an ignore-list, because an ignore-list that grows is how a dead-man
 quietly stops meaning anything. Disable what does not work instead — `smartctl` on the
 command line is unaffected, and it was the only SMART path any of these scripts used.
 
+## The sequel: it was not the port that was hardcoded, it was the device name (2026-09-15)
+
+The section above congratulates itself for replacing `2-1` with dynamic resolution before anyone
+moved the plug. The same bug has a second face, and that one was not caught early. It cost five
+hours of degraded service.
+
+One ordinary link drop. The disk was back in three seconds and perfectly healthy: SMART
+reallocated 0, pending 0, uncorrectable 0; ext4 replayed its journal and `e2fsck -p` called it
+clean. But it **came back under a different name**.
+
+```
+the filesystem was still mounted when the link dropped
+  → the dying device kept its sd index
+    → on re-enumeration the kernel had to hand out the next letter
+   /dev/sda1  ──────────────────────────────────>  /dev/sdb1
+```
+
+Line 16 of `ssd-recover.sh` read `DEV=/dev/sda1`. So it could not find the disk, concluded the
+disk was dead, and started doing exactly what it was written to do: deauthorise and reauthorise
+the USB port, every 60 seconds. Against a healthy drive. For five hours. 129 failed recoveries,
+one success. And **the churn itself is what kept the drive from settling** — the recovery
+mechanism became the fault, which is the third time this document records that same shape.
+
+`fstab` uses PARTUUID, so the mounting side was never the problem. The problem was every script
+that asked "is the disk there?". The fix is the same shape as `usbdev-rtl9210.sh`, one dimension
+over:
+
+```bash
+# ssd-dev.sh — resolve this drive's CURRENT /dev name. Never assume sda.
+#   ssd-dev.sh part  -> partition (mount, dumpe2fs, e2fsck)
+#   ssd-dev.sh disk  -> whole disk (smartctl)
+PARTUUID=<your PARTUUID>
+BYID=/dev/disk/by-id/usb-Realtek_RTL9210B-CG_<serial>-0:0
+
+part=$(readlink -f "/dev/disk/by-partuuid/$PARTUUID" 2>/dev/null)
+[ -b "$part" ] || part=$(readlink -f "${BYID}-part1" 2>/dev/null)
+[ -b "$part" ] || part=$(blkid -c /dev/null -t "PARTUUID=$PARTUUID" -o device | head -1)
+```
+
+The three-layer fallback earns its keep: udev's symlinks lag a re-enumeration by a moment, and
+`blkid` without `-c /dev/null` consults the `/etc/blkid.tab` cache and will happily hand back a
+device node from the previous enumeration.
+
+The full sweep found six: `ssd-recover.sh`, `ssd-report.sh`, `ssd-linkwatch.sh`, `ssd-soak.sh`,
+`root-backup.sh`, and the `degraded-notify.service` that pushes the SSD off the bus on a degraded
+boot. Exactly like the port path before it, invisible until the day it matters.
+
+### The real damage was not the disk, it was whoever held the mount
+
+A second, independent problem surfaced here, and it has nothing to do with device names: **the
+recovery script's idea of its own blast radius was out of date.**
+
+`ssd-recover.sh` predates the move of hot data onto the SSD, so it only ever knew how to re-bind
+`/var/lib/qbt`. Three more binds were added to fstab afterwards and it never learned about them.
+The disk could come back and the data still would not be where the services look for it.
+
+Worse: **remounting on the host does not repair a process that was holding the mount when it
+vanished.**
+
+```
+docker (Home Assistant)
+  └─ binds are resolved at container start
+     └─ after the host remounts, the container still holds a dead view
+        └─ recorder loops on sqlite3.OperationalError: unable to open database file
+        └─ fix: docker restart homeassistant
+
+rootless podman (UniFi OS Server) — worse
+  └─ the pause process pins its own mount namespace
+     └─ a new podman client JOINS that surviving namespace
+        └─ /proc/<pid>/mountinfo:  8:1 … /dev/sda1 rw,shutdown   ← dead
+           while the host is already on  8:17 … /dev/sdb1 rw      ← live
+        └─ so restarting the unit only ever produces
+           faccessat …/libpod/bolt_state.db: input/output error
+```
+
+The rootless-podman case has to be torn down in order: `systemctl stop` →
+`loginctl terminate-user` → `pkill -9 -u` → **`loginctl enable-linger`** (`terminate-user` takes
+the lingering user manager with it, and without this step podman switches to complaining *no
+systemd user session available*) → `reset-failed` → `start`. An orphaned `pasta` also keeps the
+published ports, and the new instance cannot bind until it is killed.
+
+### Never give a recovery mechanism unlimited leverage
+
+The real lesson here is not that names change. It is that **a recovery ladder with no backoff
+turns a transient fault into a sustained one**. Current behaviour:
+
+- After 5 consecutive failures, only 1 run in 10 performs the physical escalation (`authorized`
+  toggle / driver rebind). The cheap re-mount check still runs every time.
+- `alert()` is rate-limited to one per 30 minutes — a genuinely dead drive must not push a
+  notification every 60 seconds all night.
+- Restarting dependents is gated to one pass per 10 minutes, or a service that fails to come up
+  for its own reasons becomes a restart storm.
+
+Three more real defects, found only by an adversarial review, are worth listing separately
+because they all belong to the class that compiles, runs, and reports nothing:
+
+- **`flock` has to be taken before the log rotation.** The original order was `exec >> "$LOG"`
+  and then rotate — and the rotation is a `mv`, which swaps the inode out from under an stdout
+  that is already pointing at the old one. Every later line of that run goes into unlinked
+  space. Nothing to find afterwards, and no error at the time.
+- **`unbind`/`bind` must go through the device's own `driver` symlink, not a hardcoded
+  `usb-storage`.** This bridge has been on UAS for weeks, so that step was writing into a path
+  that does not exist and silently doing nothing.
+- **When the bridge cannot be located, do not fall back to a guessed port.** The original said
+  `|| echo /sys/bus/usb/devices/2-1`; that socket now holds a different peripheral, so the only
+  thing that fallback could achieve is dropping an unrelated device while still not recovering
+  the SSD. Skip the escalation instead.
+
+### Finishing the sentence about alerts dying with the machine
+
+The closing section says an alert raised by the machine dies with the machine. This was the mild
+version of that: `ha-alert.sh` went only through Home Assistant — which runs on this box, off a
+database on this SSD. A storage failure is precisely the event most able to silence the alarm
+that reports it.
+
+The alert did get through this time (HA core survived; only its recorder's DB bind was cut off).
+But the script used plain `curl -s`, so a 401 and a delivery were indistinguishable, and there
+was no second path. Now there are two:
+
+```
+Path 1  curl -f → Home Assistant (push + persistent notification)   only 2xx counts
+Path 2  tried ONLY when path 1 did not demonstrably succeed
+        └─ the heartbeat Worker's /fail endpoint → email (a path off this machine)
+every alert is appended to /var/lib/ha-alert.log:
+        HA-OK │ HA-DOWN fell back │ UNDELIVERED
+```
+
+A post-mortem must never rest on the notification having been delivered, so the local log is
+written unconditionally. Note that the URL carries `?token=`, so the `/fail` suffix goes into the
+**path**, not onto the end of the whole string — otherwise the token lands inside the query value
+and every degraded ping 403s. This repository has already been bitten by that once.
+
+Finally, `heartbeat.sh` gained two fail conditions it should always have had. It had always
+reported `ssd=DOWN` in the body, but that never set `/fail`. The only reason it pinged `/fail`
+during this outage was the recovery unit happening to land in a failed state — **had it merely
+retried quietly, the body would have read `ssd=DOWN` and nobody would have been told.** Now
+`ssd=DOWN` and any missing bind each set `/fail`, after a 180 s boot grace so a reboot cannot mail
+a false alarm; and the body carries `dev=` (the current `/dev` node) and `binds=ok/total`, because
+"mounted" and "the data is where the services look for it" are two different questions.
+
 ## Two more things worth copying
 
 **A watchdog you did not check is a watchdog you do not have.** The BCM2835 hardware

@@ -1,0 +1,10 @@
+[Unit]
+Description=Degraded boot from SD clone - offline SSD and mark system
+ConditionPathExists=/run/initramfs/degraded-boot
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/degraded-offline-ssd.sh
+
+[Install]
+WantedBy=multi-user.target

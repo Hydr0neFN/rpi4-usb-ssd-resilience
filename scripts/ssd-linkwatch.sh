@@ -22,7 +22,7 @@ PREV=""
 echo "$NOW" > "$STATE"
 
 if [ -n "$PREV" ] && [ "$PREV" != "$NOW" ]; then
-  SM=$(timeout 20 smartctl -A -d sat /dev/sda 2>/dev/null)
+  SM=$(timeout 20 smartctl -A -d sat "$(/usr/local/sbin/ssd-dev.sh disk)" 2>/dev/null)
   PC=$(awk '$1=="12"{print $10}' <<<"$SM")
   PR=$(awk '$1=="192"{print $10}' <<<"$SM")
   TP=$(awk '$1=="194"{print $10}' <<<"$SM")
