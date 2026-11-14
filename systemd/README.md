@@ -1,6 +1,6 @@
-# unit 檔與 udev 規則
+[English](README.en.md) · **繁體中文**
 
-**繁體中文** · [English](README.en.md)
+# unit 檔與 udev 規則
 
 這裡收錄的是直接從跑這套儲存韌性機制的那台機器上抓下來的**實際配置檔案**。因為每個檔案在 Linux 系統中的安裝路徑各不相同，在此統一攤平放在同一個目錄。請參考下表將檔案複製到對應位置，並執行 `systemctl daemon-reload`。
 

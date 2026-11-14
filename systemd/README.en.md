@@ -1,6 +1,6 @@
-# Unit Files and udev Rules
-
 **English** · [繁體中文](README.md)
+
+# Unit Files and udev Rules
 
 This directory contains the **actual configuration files** taken directly from the host running this storage resilience setup. Because their installation paths across the Linux system differ, they are kept flat in a single directory here. Refer to the table below to copy each file to its respective location, then run `systemctl daemon-reload`.
 
