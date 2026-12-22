@@ -2,12 +2,12 @@
 
 # unit 檔與 udev 規則
 
-這裡收錄的是直接從跑這套儲存韌性機制的那台機器上抓下來的**實際配置檔案**。因為每個檔案在 Linux 系統中的安裝路徑各不相同，在此統一攤平放在同一個目錄。請參考下表將檔案複製到對應位置，並執行 `systemctl daemon-reload`。
+這裡收錄的是直接從跑這套儲存裝置防故障機制的那台機器上抓下來的**實際設定檔**。因為每個檔案在 Linux 系統中的安裝路徑各不相同，在此統一攤平放在同一個目錄。請參考下表將檔案複製到對應位置，並執行 `systemctl daemon-reload`。
 
 | 檔名 | 安裝到 |
 |---|---|
-| `ssd-recover.service` / `ssd-recover.timer` | `/etc/systemd/system/`——USB 磁碟復原與 60 秒 backstop |
-| `98-rtl9210-recover.rules` | `/etc/udev/rules.d/`——橋接器一列舉就觸發復原 |
+| `ssd-recover.service` / `ssd-recover.timer` | `/etc/systemd/system/`——USB 磁碟復原，加上每 60 秒一次的保底檢查 |
+| `98-rtl9210-recover.rules` | `/etc/udev/rules.d/`——橋接器一被系統偵測到就觸發復原 |
 | `99-rtl9210-timeout.rules` | `/etc/udev/rules.d/`——給這顆橋接器較長的 SCSI timeout |
 | `systemd-system.conf.d-10-watchdog.conf` | `/etc/systemd/system.conf.d/10-watchdog.conf` |
 | `ssd-linkwatch.service` / `ssd-linkwatch.timer` | `/etc/systemd/system/`——斷線監看，每 30 秒 |
@@ -21,8 +21,8 @@
 - **udev 規則寫死了 `0bda:9210`**（Realtek RTL9210）。請改成你自己橋接器的 ID，或者如果你的碟不是 USB 就直接刪掉這兩條規則。
 - `ssd-recover.sh` 與 `root-backup.sh` 會呼叫 `/usr/local/sbin/ha-alert.sh`（Home Assistant 通知）與 `/usr/local/sbin/io-health.sh`（SMART / dmesg 檢查）。`ha-alert.sh` 放在 `../scripts/`；`io-health.sh` 是主機專屬的，**沒有包含在 repo 裡**——跑 `root-backup.sh` 之前要自己補一支，或把那一行刪掉。
 - `heartbeat.sh` 在這裡沒有對應的 unit，需要 `/etc/heartbeat.url` 和你自己的 timer。
-- `root-backup.sh` 假設的佈局寫在 [`../README.md`](../README.md)：root 在 SD 卡、USB 碟以 `nofail` 掛在 `/mnt/ssd`。不符合就會拒絕執行，但跑之前務必先看過腳本——它用的是 `rsync --delete`，而目的地上同時放著活資料。
-- `root-backup.sh` 會取用 `flock /run/ssd-recover.lock`，避免 60 秒的復原 timer 在 rsync 中途把碟卸載掉。
+- `root-backup.sh` 假設的佈局寫在 [`../README.md`](../README.md)：root 在 SD 卡、USB 碟以 `nofail` 掛在 `/mnt/ssd`。不符合就會拒絕執行，但跑之前務必先看過腳本——它用的是 `rsync --delete`，而目的地上還放著正在使用中的資料。
+- `root-backup.sh` 會先拿 `flock /run/ssd-recover.lock` 鎖，避免 60 秒的復原 timer 在 rsync 中途把碟卸載掉。
 
 ## 安裝後的檢查
 
