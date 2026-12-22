@@ -4,7 +4,8 @@
 
 ## Do not page a human for a failure you already fixed
 
-The recovery ladder worked 17 times out of 17. Every one of those successes also
+In its first day the recovery ladder worked 17 times out of 17 (it did not stay that way, see
+[recovery.md](recovery.md)). Every one of those successes also
 sent a phone notification, because the health check alerted on a *symptom counter* rather
 than on an outcome. A night of "I/O error delta 12 (warning 1/3)" pushes teaches the owner
 to swipe them away, which is precisely how the one that matters gets missed.
@@ -88,9 +89,9 @@ a false alarm; and the body carries `dev=` (the current `/dev` node) and `binds=
 ## Two more things worth copying
 
 **A watchdog you did not check is a watchdog you do not have.** The BCM2835 hardware
-watchdog caps at 15 s — `cat /sys/class/watchdog/watchdog0/timeout`. Request 10 s and
-systemd will report 15 s; request 30 s and you silently get 15 s anyway. Plan around the
-real ceiling.
+watchdog counter tops out around 15 s — `cat /sys/class/watchdog/watchdog0/timeout`. On this box
+I requested 10 s and systemd reported 15 s. Check what you got and plan around the hardware
+ceiling.
 
 **Every alert your box can raise dies with the box.** Notifications routed through a
 service running *on* the machine tell you nothing about a power cut, a dead card, or a

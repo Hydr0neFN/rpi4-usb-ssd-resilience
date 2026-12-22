@@ -10,11 +10,17 @@
 | `98-rtl9210-recover.rules` | `/etc/udev/rules.d/`——橋接器一列舉就觸發復原 |
 | `99-rtl9210-timeout.rules` | `/etc/udev/rules.d/`——給這顆橋接器較長的 SCSI timeout |
 | `systemd-system.conf.d-10-watchdog.conf` | `/etc/systemd/system.conf.d/10-watchdog.conf` |
+| `ssd-linkwatch.service` / `ssd-linkwatch.timer` | `/etc/systemd/system/`——斷線監看，每 30 秒 |
+| `ssd-report.service` / `ssd-report.timer` | `/etc/systemd/system/`——每天 09:07 的摘要 |
+| `degraded-notify.service` | `/etc/systemd/system/`——只用於從 SD 備份降級開機（要有 `/run/initramfs/degraded-boot`，這個 repo 裡沒有東西會建立它） |
+| `../scripts/*.sh` | `/usr/local/sbin/`，加執行權限——unit 和腳本都用這個路徑呼叫 |
 
 ## 啟用之前務必確認
 
+- **先改 `ssd-dev.sh`：** `PARTUUID` 和 `BYID` 是佔位字串，不填的話腳本連語法都過不了。
 - **udev 規則寫死了 `0bda:9210`**（Realtek RTL9210）。請改成你自己橋接器的 ID，或者如果你的碟不是 USB 就直接刪掉這兩條規則。
-- `ssd-recover.sh` 與 `root-backup.sh` 會呼叫 `/usr/local/sbin/ha-alert.sh`（Home Assistant 通知）與 `/usr/local/sbin/io-health.sh`（SMART / dmesg 檢查）。這兩支是主機專屬的，**沒有包含在 repo 裡**。`ha-alert.sh` 有 `[ -x ]` 保護，不存在就自動跳過；**`io-health.sh` 沒有**——你得自己補一支，或是在使用 `root-backup.sh` 之前把那一行刪掉。
+- `ssd-recover.sh` 與 `root-backup.sh` 會呼叫 `/usr/local/sbin/ha-alert.sh`（Home Assistant 通知）與 `/usr/local/sbin/io-health.sh`（SMART / dmesg 檢查）。`ha-alert.sh` 放在 `../scripts/`；`io-health.sh` 是主機專屬的，**沒有包含在 repo 裡**——跑 `root-backup.sh` 之前要自己補一支，或把那一行刪掉。
+- `heartbeat.sh` 在這裡沒有對應的 unit，需要 `/etc/heartbeat.url` 和你自己的 timer。
 - `root-backup.sh` 假設的佈局寫在 [`../README.md`](../README.md)：root 在 SD 卡、USB 碟以 `nofail` 掛在 `/mnt/ssd`。不符合就會拒絕執行，但跑之前務必先看過腳本——它用的是 `rsync --delete`，而目的地上同時放著活資料。
 - `root-backup.sh` 會取用 `flock /run/ssd-recover.lock`，避免 60 秒的復原 timer 在 rsync 中途把碟卸載掉。
 

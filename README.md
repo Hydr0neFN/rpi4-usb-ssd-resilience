@@ -2,249 +2,112 @@
 
 # Surviving a flaky USB SSD on a Raspberry Pi 4
 
-The probe host was crashing whenever the desk was bumped. This is what was actually
-wrong, and the three bugs found while proving the fix works — including two that would
-have left the machine dead and unreachable.
+My network probe host crashed whenever the desk got bumped. The root filesystem sat on a USB SSD, so a momentary contact glitch took down the whole machine and the log of the glitch with it. Now root lives on the SD card and the Pi brings the SSD back by itself (22 s, hands-off, in a disconnect test). This repo is the scripts, and the story of the two times I was wrong about them.
 
-Hardware: RPi 4, DietPi on Debian 13, USB SSD behind a **Realtek RTL9210B-CG**
-(`0bda:9210`), root filesystem on that SSD.
+Hardware: RPi 4, DietPi on Debian 13, USB SSD behind a **Realtek RTL9210B-CG** (`0bda:9210`).
 
-## At a glance
+![Recovery runs: 17 of 17 succeeded by 2026-08-28; on 2026-09-15 the same script failed 129 times before 1 success](docs/img/recovery-runs.png)
 
-| | |
-|---|---|
-| Problem | A momentary contact glitch on the USB connector took down the whole host, not one mount. |
-| What I built | USB hardening, a udev-triggered recovery ladder, a link watcher and a daily digest. |
-| Result | 17 automatic recoveries, 0 failures. 22 s from a real disconnect back to service. 0 link drops in 9 h 43 min after the enclosure was reseated. |
-| Stack | RPi 4, DietPi on Debian 13, systemd, udev, bash, ext4, smartmontools, RTL9210B-CG (`0bda:9210`). |
-| Status | Active. Last incident documented 2026-09-15. |
+## Root on the disk that falls off
 
-## How it works
+The obvious mistake was the layout. A wobbly connector should cost you a mount. With root on the SSD, every flicker was fatal. Three more things looked wrong at the time:
 
+- The bridge was on UAS with no quirks set, a combination with a reputation for stalls on the Pi 4.
+- Every boot logged `usb 2-1: enable of device-initiated U1 failed`, a USB3 link power management negotiation failing.
+- `/var/log` is a 50 MB tmpfs under DietPi, and the persistent journal lived on the SSD, so when the disk dropped, the record of the drop went down with it.
+
+None of these was ever proven to be the cause. **Check where your logs live first** when you debug intermittent storage.
+
+So I swapped the roles (2026-08-27): root on the SD card, the SSD a `nofail` data mount, `RequiresMountsFor=` on services that use it, and USB quirks applied only after root was off the disk. The fstab lines, quirks and udev rules are in [Recovery design and the bugs behind it](docs/recovery.md).
+
+## Then I pulled the disk on purpose
+
+Unbinding the device at the bus found three bugs that normal running never shows:
+
+1. **The bridge does not come back on its own.** It re-enumerates, loops on `reset SuperSpeed USB device` and no block device appears. A SCSI rescan does nothing. Toggling `authorized` 0 then 1 brought it back every time I tried.
+2. **The udev rule could never fire.** I triggered on `sda1`, which is exactly what recovery has to create. The rule now matches the bridge, on `add`, `bind` and `change`.
+3. **systemd would have refused to help.** A flapping plug exceeds the default 5 starts in 10 s, so the unit needs `StartLimitIntervalSec=0` and the script takes `flock -n`.
+
+## Power or data? SMART already knows
+
+The same night (2026-08-27 to 28) the disk started dropping again, root safely on the SD card, the drive idle, one drop every 40 to 90 s at the worst. `dmesg` showed a disconnect followed 0.3 s later by a fresh enumeration, so something physical broke the link. Which part to buy depends on whether the drive lost power, and SMART counts that:
+
+```mermaid
+flowchart TD
+  A["dmesg: USB disconnect, then a new device number"] --> B{"SMART 12 / 192 counters moved?"}
+  B -- yes --> P["Drive lost 5 V: contact, cable, power budget"]
+  B -- no --> L["Data link broke: reseat, other port, USB 2.0, new enclosure"]
 ```
-  udev: add|bind|change             ssd-recover.timer every 60 s
-  on 0bda:9210                                |
-        \                                     |
-         +--------------+---------------------+
-                        v
-                 ssd-recover.sh  (flock -n)
-                        |
-        +---------------+----------------+
-        |                                |
-   1 already mounted, writable       2 stale mount -> umount -l
-        |                                |
-        +---------------+----------------+
-                        v
-   3 up to 4x: rescan -> authorized toggle -> driver rebind
-   4 mount, write test; e2fsck -p only if that fails
-   5 re-bind data mounts, restart dependents
-                        |
-                        v
-              /var/lib/ssd-recover.log  (SD card)
-
-  ssd-linkwatch.sh -> drop rate -> alert
-  ssd-report.sh    -> on-demand + daily digest
-  heartbeat.sh     -> off-box ping; silence is the alert
-```
-
-Root lives on the SD card; the SSD is a `nofail` data mount, so losing it costs a mount
-and not the kernel. The udev rule fires when the bridge enumerates, with a 60 s timer as
-the backstop. A run checks first and escalates one step at a time. Logs live on the SD
-card, so they outlive the disk being diagnosed.
-
-## What was wrong
-
-Only the first is obvious.
-
-**1. Root lived on the removable disk.** A momentary contact glitch on a USB connector
-should cost you a mount. It should not cost you the kernel. With root on the SSD, every
-flicker was fatal.
-
-**2. UAS was bound to the bridge.** `/sys/bus/usb/drivers/uas/2-1:1.0`, no quirks set
-anywhere. RPi 4 + RTL9210 + UAS is a well-known stall combination.
-
-**3. USB3 link power management was failing every boot:**
-
-```
-usb 2-1: enable of device-initiated U1 failed
-```
-
-LPM negotiation failing is a classic source of spurious disconnects and is easy to miss
-because the device works anyway.
-
-**4. There was no evidence, and that was structural.** The persistent journal was
-bind-mounted from a directory **on the SSD**, and `/var/log` is a 50 MB tmpfs (DietPi
-ramlog). So when the disk dropped, the log of the disk dropping died with it.
-`journalctl --list-boots` showed one boot. Months of crashes, zero forensics.
-
-> If you are debugging intermittent storage, check where your logs live **first**.
-> Everything else is guessing until that is fixed.
-
-## The fix
-
-**Invert the roles.** Root on the SD card; the SSD demoted to a `nofail` data mount.
-
-```
-# /etc/fstab
-PARTUUID=<ssd>  /mnt/ssd  ext4  nofail,noatime,x-systemd.device-timeout=10,x-systemd.mount-timeout=20  0 0
-/mnt/ssd/var/lib/<app>  /var/lib/<app>  none  bind,nofail,x-systemd.requires=/mnt/ssd  0 0
-```
-
-Plus `RequiresMountsFor=` on the service that uses the data, so it cannot start against
-an empty mountpoint and quietly corrupt its own state.
-
-The kernel quirks (`IGNORE_UAS`, `NO_LPM`, `autosuspend=-1`), the udev SCSI timeout rule,
-the confirmation lines and the cost (~153 MB/s sequential read) are in
-[Recovery design and the bugs behind it](docs/recovery.md).
-
-> **Order matters.** Apply the USB quirks only *after* root is off the SSD. If bulk-only
-> transport turns out to break your bridge while root still lives on it, the machine will
-> not boot — and you may not be there to fix it.
-
-## Testing it found three bugs
-
-None of these show up until you pull the disk. Simulate it at the bus level by
-unbinding and rebinding the device; the commands and the full udev rules are in
-[Recovery design and the bugs behind it](docs/recovery.md).
-
-**Bug 1 — the bridge does not come back on its own.** After a rebind it re-enumerates,
-then **no block device ever appears**; it loops on
-`usb 2-1: reset SuperSpeed USB device number 2 using xhci_hcd`. A SCSI host rescan does
-**not** fix it. What does, reliably, first attempt, every time:
-
-```
-echo 0 > /sys/bus/usb/devices/2-1/authorized
-sleep 4
-echo 1 > /sys/bus/usb/devices/2-1/authorized
-```
-
-Deauthorising forces a genuine re-enumeration instead of the half-initialised reset loop.
-This is the single most useful thing in this document.
-
-**Bug 2 — the udev rule can never fire.** The obvious trigger is `sda1`, but `sda1` is
-exactly what recovery has to *create*: the rule waits forever for the thing it is
-supposed to produce. Trigger on the USB bridge instead, and match `bind` as well as
-`add`, because a driver-level rebind emits `bind`.
-
-**Bug 3 — systemd start-rate-limiting fights you exactly when it matters.** Default is 5
-starts per 10 s. A flapping connector blows straight through that, and systemd then
-*refuses* to start the recovery unit. Set `StartLimitIntervalSec=0`, and take a
-`flock -n` in the script so overlapping triggers step aside.
-
-### The recovery ladder
-
-[`scripts/ssd-recover.sh`](scripts/ssd-recover.sh), triggered by udev and by a 60 s
-backstop timer:
-
-1. Fast path — already mounted and writable, do nothing.
-2. Stale mount whose device vanished → stop the one service holding handles, then
-   `umount -l`. **Not** `fuser -k -m`, which would take Docker and everything else with it.
-3. Up to 4 attempts of: SCSI rescan → `authorized` toggle → `usb-storage` unbind/rebind.
-4. Mount, then **verify it did not land read-only** and pass a write smoke test. Only if
-   that fails, run `e2fsck -p`; refuse to mount and alert if it returns ≥ 2.
-5. Re-bind the data mount, restart the dependent service.
-
-Measured, hands-off, from a real disconnect: 22 seconds. During the outage the OS never
-blinked: root writable, Docker, Home Assistant, Tailscale, SSH and the probe all stayed
-up.
-
-## The fault was physical
-
-Two weeks later the same host started dropping the disk again — root on the SD card,
-every quirk verified active, and the drive completely idle. The alerts said "I/O error
-delta 12". The signature that settles it is in `dmesg`:
-
-```
-usb 2-1: USB disconnect, device number 6
-usb 2-1: new SuperSpeed USB device number 7 using xhci_hcd   <- 0.3 s later
-```
-
-A **disconnect followed by a fresh enumeration** is not a command timeout, not UAS, and
-not a link-power-management failure. Something in the physical path — connector, cable,
-or the bridge itself — broke the link. No kernel parameter fixes that.
-
-**SMART tells you which fault, for free.** Attributes `12 Power_Cycle_Count` and
-`192 Power-Off_Retract_Count` advance only when the drive genuinely loses power:
 
 ```
 smartctl -A -d sat /dev/sda | awk '$1==12||$1==192||$1==194'
 ```
 
-Across ten link drops both counters stayed **flat**; across two deliberate physical
-unplugs the same evening `Power_Cycle_Count` moved **2867 → 2869**. The drops never
-removed power. Verdict: SuperSpeed signal integrity, not the power rail. A USB 2.0 port
-is the real escalation (480 Mb/s instead of 5 Gb/s, ~150 MB/s traded for ~40 MB/s; here
-a weekly 20 GB backup went from 3 minutes to 10).
+Across ten drops `Power_Cycle_Count` and `Power-Off_Retract_Count` stayed flat. Two deliberate unplugs the same evening moved `Power_Cycle_Count` **2867 → 2869**, so the counter works. It was the data link.
 
-Moving the enclosure to the other USB3 port on the same host, and fixing the Pi and the
-enclosure physically in place, ended it: before, one drop every 40–90 s; after, **0 in
-9 h 43 min**, the USB device number **stayed at 30**, `dmesg` silent since the mount, and
-the filesystem `clean` with `FS Error count 0`.
+I moved the enclosure to the other USB3 port and fixed the Pi and the enclosure in place:
 
-Then a deliberate soak: 4 GiB written at 104 MB/s, read back at 291 MB/s, then a
-simultaneous read and write pass. The device number never moved, no new I/O errors, SSD
-peaked at 43 °C. The fault was the **socket contact and plug seating** — not the cable,
-not the bridge, not the drive: SMART said the drive was healthy, the power counters said
-it never lost 5 V, `get_throttled` said the host never browned out, and the drops happened
-at idle, at 34 °C, with every quirk verified active. The USB2 fallback was never needed.
+| | before | after (first 9 h 43 min) |
+|---|---|---|
+| link drops | one every 40–90 s | 0 |
+| USB device number | walked 3 → 10 in five hours | stayed at 30 |
+| filesystem | journal replay on every drop | `clean`, `FS Error count 0` |
 
-The `-d sat` caveat and the lost-write detail are in
-[Diagnosis: prove which layer failed](docs/diagnosis.md).
+A soak (4 GiB written at 104 MB/s, read at 291 MB/s, then both at once) passed, SSD peaking at 43 °C. The verdict was socket contact and plug seating. One more drop came on 2026-09-15, and that one hurt because of my own script. The full elimination is in [Diagnosis](docs/diagnosis.md).
 
-### What the resilience work bought
+Two days after the cutover (2026-08-29) I also removed the UAS quirk: the drops had been the socket, not UAS, and the bridge has run on UAS since.
 
-It did not fix the hardware. It made the hardware failure *survivable while the hardware
-failure was being found*, which is a different and more useful property:
+## The day the recovery script was the fault
 
-- **17 automatic recoveries, 0 failures.** Every drop was repaired without a human.
-- **The OS never blinked.** Root on the SD card, so a disk that vanished 27 times in one
-  session took down nothing: Docker, Home Assistant, Tailscale, SSH and the network probe
-  all stayed up.
-- **No data was lost**, and the reason is worth being honest about: the volume happened to
-  be idle. `data=ordered` loses in-flight data pages silently on an aborted journal. This
-  was survivable, not safe.
+On 2026-09-15 the link dropped once. The disk was back in three seconds and healthy, but the old mount still held `sda`, so the SSD came back as **`sdb`**. `ssd-recover.sh` had `/dev/sda1` hardcoded, declared the disk dead and power-cycled the USB port every 60 s for five hours. 129 failed recoveries, one success. The churn is what kept the drive from settling.
 
-<!-- The uncomfortable half. -->
-And it has a cost that is easy to miss: **automatic recovery converts a hardware failure
-into silence.** A disk re-enumerating every 90 seconds looked, from the outside, like a
-working machine. Recovery machinery must therefore report the *rate* of what it repaired,
-not just the failures it could not — otherwise it hides exactly the trend you needed.
+Two other things surfaced: the script only restored one of the four bind mounts, and containers kept a dead view of the old mount until restarted. The fix resolves the device by PARTUUID ([`ssd-dev.sh`](scripts/ssd-dev.sh)), restores every bind, restarts what was holding the mount, and backs off.
 
-## What stays open
+## What it does now
 
-- The physical fix is a reseated plug and a fixed position. The resilience work did not
-  fix the hardware.
-- No data was lost only because the volume was idle. Under write load, `data=ordered`
-  drops in-flight data pages and journal replay does not bring them back.
-- Automatic recovery hides a dying disk unless the rate is reported; the watcher does.
-- The BCM2835 hardware watchdog caps at 15 s. Plan around the real ceiling.
-- Every alert dies with the box; the off-box heartbeat covers that. See
-  [Monitoring that does not cry wolf](docs/monitoring.md).
-
-## Build / run
-
-Copy each file to the path in the table in
-[`systemd/README.en.md`](systemd/README.en.md), then run:
-
+```mermaid
+flowchart TD
+  U["udev: bridge 0bda:9210 appears"] --> S["ssd-recover.sh (flock -n)"]
+  T["timer, every 60 s"] --> S
+  S --> H{"mounted and writable?"}
+  H -- yes --> B["restore any missing bind, done"]
+  H -- no --> M["stop qbittorrent, lazy-unmount stale mounts"]
+  M --> R["up to 4 tries: rescan, authorized toggle, driver rebind"]
+  R --> F["mount and write test; e2fsck -p only if that fails"]
+  F --> D["re-bind data mounts, restart dependents"]
 ```
+
+After 5 failures in a row, only 1 run in 10 touches the USB port. It logs to the SD card. Beside it:
+
+- [`ssd-linkwatch.sh`](scripts/ssd-linkwatch.sh) checks the USB device number every 30 s, records SMART power counters at each drop and alerts at 3 drops an hour.
+- [`ssd-report.sh`](scripts/ssd-report.sh) is the on-demand report and a daily digest that stays silent on a clean day.
+- [`heartbeat.sh`](scripts/heartbeat.sh) pings something off the box, so silence itself is an alert.
+
+Why alerts are shaped like that (including a health check that disarmed my backup) is in [Monitoring that does not cry wolf](docs/monitoring.md).
+
+## Using it
+
+These are the files from my host, so read them before running them.
+
+1. Move root off the SSD first. `usb-harden.sh` refuses to run otherwise.
+2. Fill in `PARTUUID` and `BYID` in `scripts/ssd-dev.sh`. As published they are placeholders and the script does not parse.
+3. Another bridge: change `0bda:9210` in the udev rules, `usbdev-rtl9210.sh` and `usb-harden.sh`. Change the bind list in `ssd-recover.sh` and `heartbeat.sh`.
+4. `usb-harden.sh` still adds `usb-storage.quirks=0bda:9210:u` (bulk-only). Delete that line unless you want it.
+5. Copy the files as listed in [`systemd/README.en.md`](systemd/README.en.md), then:
+
+```sh
+udevadm control --reload
 systemctl daemon-reload
-systemctl status ssd-recover.timer
-udevadm test /sys/bus/usb/devices/2-1 2>&1 | grep -i ssd-recover
+systemctl enable --now ssd-recover.timer ssd-linkwatch.timer ssd-report.timer
 findmnt /mnt/ssd
 tail -5 /var/lib/ssd-recover.log
 ```
 
-Root must already be on the SD card before you apply the USB quirks: `usb-harden.sh`
-refuses to run otherwise.
+## What is still open
 
-## Repo layout
+- The fix was a reseated plug in a fixed position. No software here repairs hardware.
+- No data was lost on 2026-08-28 only because the volume was idle. Under write load, `data=ordered` drops in-flight data pages and journal replay does not bring them back. Call it survivable, not safe.
+- Automatic recovery turns a hardware failure into silence unless something reports the rate.
+- The BCM2835 watchdog tops out around 15 s. Plan around that.
 
-| Path | Contents |
-|---|---|
-| `scripts/` | Recovery, link watching, reporting, backup and USB hardening. |
-| `systemd/` | Unit files and udev rules; install paths are in `systemd/README.en.md`. |
-| `docs/` | Deep dives: diagnosis, recovery design, monitoring. |
-
-## License
-
-MIT. See [LICENSE](LICENSE).
+`scripts/` holds recovery, watching, reporting, backup and hardening; `systemd/` the units and udev rules; `docs/` the long versions. MIT, see [LICENSE](LICENSE).

@@ -1,0 +1,17 @@
+{
+  "recovery": {
+    "source": "docs/monitoring.md (17 of 17, log as of 2026-08-28) and docs/recovery.md (129 failed, 1 success on 2026-09-15)",
+    "rows": [
+      {
+        "label": "2026-08-27/28\nloose socket",
+        "ok": 17,
+        "failed": 0
+      },
+      {
+        "label": "2026-09-15\ndrive returns as sdb",
+        "ok": 1,
+        "failed": 129
+      }
+    ]
+  }
+}

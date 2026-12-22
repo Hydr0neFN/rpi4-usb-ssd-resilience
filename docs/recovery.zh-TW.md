@@ -22,7 +22,7 @@ usbcore.quirks=0bda:9210:k        # NO_LPM -> stop the U1/U2 negotiation that wa
 usbcore.autosuspend=-1
 ```
 
-再用 udev 給 SCSI 層重試的空間，不要一卡住就放棄：
+再用 udev 放寬 SCSI 層的 timeout，讓它有時間重試，不要一卡住就放棄：
 
 ```
 ACTION=="add|change", KERNEL=="sd[a-z]", SUBSYSTEMS=="usb", ATTRS{idVendor}=="0bda", ATTRS{idProduct}=="9210", \
@@ -36,7 +36,9 @@ usb 2-1: UAS is ignored for this device, using usb-storage instead
 usb-storage 2-1:1.0: Quirks match for vid 0bda pid 9210: 800000
 ```
 
-`U1 failed` 那行就不再出現。代價：關掉 command queuing 後，循序讀取掉到約 153 MB/s。對純資料碟來說很划算，而且還是 SD 卡的好幾倍。
+`U1 failed` 那行就不再出現。套用當天量到的循序讀取約 153 MB/s；隔天同樣是 bulk-only 的耐久測試讀回 291 MB/s，所以 153 只是某一次量到的值，不能代表 bulk-only 會讓速度掉多少。
+
+**後續：** 2026-08-29 我把 `:u`（IGNORE_UAS）拿掉了。掉線原因後來查明是插孔，橋接器從那天起一直跑 UAS。`usb-harden.sh` 目前仍會加上三個參數，不想用 bulk-only 就刪掉那一行。
 
 > **順序很重要。** USB quirk 一定要等 root 離開 SSD 之後再套用。萬一 bulk-only transport 弄壞你的橋接器，而 root 還在上面，機器就開不起來——而你人可能不在現場。
 
@@ -84,13 +86,13 @@ ACTION=="add|bind|change", SUBSYSTEM=="usb", ATTR{idVendor}=="0bda", ATTR{idProd
 
 [`scripts/ssd-recover.sh`](../scripts/ssd-recover.sh)，由 udev 觸發，另有 60 秒 backstop timer：
 
-1. 快速路徑——已經掛載且可寫，直接結束。
+1. 快速路徑——已經掛載且可寫：有缺的 bind 就補掛，沒有就直接結束。
 2. 掛載點還卡著、裝置已經不見 → 先停掉唯一握著 handle 的服務，再 `umount -l`。**不要**用 `fuser -k -m`，那會把 Docker 和其他東西一起帶走。
-3. 最多 4 輪：SCSI rescan → `authorized` toggle → `usb-storage` unbind/rebind。
-4. 掛載後**確認沒有變成唯讀**，並跑一次寫入測試。只有這步失敗才跑 `e2fsck -p`；回傳 ≥ 2 就拒絕掛載並發警報。健康的硬碟絕不自動 fsck，半連線的硬碟也絕不憑感覺 fsck。
+3. 最多 4 輪：SCSI rescan → `authorized` toggle → driver unbind/rebind（走介面自己的 `driver` 連結，UAS 也適用）。
+4. 掛載後**確認沒有變成唯讀**，並跑一次寫入測試。只有這步失敗才跑 `e2fsck -p`；回傳 ≥ 2 就拒絕掛載並發警報。健康的硬碟絕不自動 fsck，連線半死不活的硬碟也絕不貿然 fsck。
 5. 重新 bind 資料掛載點，重啟相依服務。
 
-實測、全程無人介入的一次真實斷線：
+拔除測試中實測、全程無人介入：
 
 ```
 20:07:20  --- trigger=udev ---
@@ -99,11 +101,11 @@ ACTION=="add|bind|change", SUBSYSTEM=="usb", ATTR{idVendor}=="0bda", ATTR{idProd
 20:07:42  mounted /mnt/ssd rw -> service restarted -> recovery complete
 ```
 
-22 秒。斷線期間作業系統完全沒停：root 可寫，Docker、Home Assistant、Tailscale、SSH 和探針都還站著，systemd 乾淨卸載掉那顆死掉的硬碟、沒有殘留殭屍掛載，資料服務也自己停下來，沒有對著空目錄繼續寫。
+22 秒。斷線期間作業系統完全沒停：root 可寫，Docker、Home Assistant、Tailscale、SSH 和探針都照常運作，systemd 順利卸載那顆死掉的硬碟、沒有殘留殭屍掛載，資料服務也自己停下來，沒有對著空目錄繼續寫。
 
 ## 寫死的 port 路徑，差點讓整套機制默默失效
 
-上面講的每一件事都指到 `/sys/bus/usb/devices/2-1`——包括唯一真的能救回這顆橋接器的 `authorized` toggle，以及 `2-1:1.0` 的 usb-storage rebind。這個路徑是**實體 port**。插頭往旁邊挪一格就變成 `2-2`，換到 USB2 port 就變成 `1-1.3`，復原階梯從此默默救不回任何東西。系統不會報錯，它就只是從此不再運作。
+上面講的每一件事都指到 `/sys/bus/usb/devices/2-1`——包括唯一真的能救回這顆橋接器的 `authorized` toggle，以及 `2-1:1.0` 的 usb-storage rebind。這個路徑是**實體 port**。插頭往旁邊挪一格就變成 `2-2`，換到 USB2 port 就變成 `1-1.3`，復原階梯從此默默救不回任何東西。系統不會報任何錯，整套機制就這樣默默失效。
 
 改用 vendor ID 和 product ID 解析裝置：
 
@@ -123,11 +125,13 @@ USBDEV=$(/usr/local/sbin/usbdev-rtl9210.sh) || USBDEV=/sys/bus/usb/devices/2-1
 USBIF="$(basename "$USBDEV"):1.0"      # for the usb-storage unbind/bind
 ```
 
-既然都查到這裡，順便把整組設定掃一遍同類的 bug。在這台機器上，udev 規則本來就綁 `idVendor`/`idProduct`、`fstab` 用 `PARTUUID`、`cmdline.txt` 的 kernel quirk 也綁 `0bda:9210`——全都跟 port 無關。只有兩支腳本寫死了插孔，這種東西平常完全看不出來，直到哪天你為了別的事換插線才踩到。
+（這是八月的寫法。`|| ...2-1` 這個 fallback 在 2026-09-15 已經從 `ssd-recover.sh` 拿掉，見本頁最後；`ssd-linkwatch.sh` 裡還留著。）
+
+既然都查到這裡，順便把整組設定掃一遍，看還有沒有同類的 bug。在這台機器上，udev 規則本來就綁 `idVendor`/`idProduct`、`fstab` 用 `PARTUUID`、`cmdline.txt` 的 kernel quirk 也綁 `0bda:9210`——全都跟 port 無關。只有兩支腳本寫死了插孔，這種東西平常完全看不出來，直到哪天你為了別的事重新插線才會踩到。
 
 ## 續集：第二個寫死的地方是裝置名稱（2026-09-15）
 
-上一節慶幸自己在有人搬動插頭之前，就把 `2-1` 換成動態解析。同一個 bug 還有第二個面向，這次沒提早抓到，代價是五小時的降級服務。
+上一節我還在慶幸，趕在有人動插頭之前就把 `2-1` 換成動態解析。結果同一個 bug 還有另一面，這次沒提早抓到，害服務降級了五小時。
 
 一次普通的斷線。硬碟三秒後就回來，健康得很：SMART reallocated 0、pending 0、uncorrectable 0；ext4 重放 journal，`e2fsck -p` 判定 clean。但它**回來時換了名字**。
 
@@ -138,9 +142,9 @@ the filesystem was still mounted when the link dropped
    /dev/sda1  ──────────────────────────────────>  /dev/sdb1
 ```
 
-`ssd-recover.sh` 第 16 行寫著 `DEV=/dev/sda1`。它找不到硬碟，判定硬碟死了，然後開始做它被寫來做的事：每 60 秒 deauthorize／reauthorize 一次 USB port。對著一顆健康的硬碟。持續五小時。129 次失敗、1 次成功。而且**這個 churn 本身讓硬碟一直無法穩定**——復原機制變成了故障本身，這是本文件第三次記錄到同一個模式。
+`ssd-recover.sh` 第 16 行寫著 `DEV=/dev/sda1`。它找不到硬碟，判定硬碟死了，接著就盡責地做它該做的事：對著一顆健康的硬碟，每 60 秒把 USB port deauthorize／reauthorize 一次，整整五小時。129 次失敗、1 次成功。而且**硬碟就是被這樣反覆重置，才一直穩定不下來**——復原機制變成了故障本身，這是本文件第三次記錄到同一個模式。
 
-`fstab` 用 PARTUUID，所以掛載這一側從來沒問題。有問題的是每一支問「硬碟在不在」的腳本。修法跟 `usbdev-rtl9210.sh` 同型，只是換一個維度：
+`fstab` 用 PARTUUID，所以掛載這一側從來沒問題。有問題的是每一支問「硬碟在不在」的腳本。修法跟 `usbdev-rtl9210.sh` 是同一招，只是這次動態解析的是裝置名稱：
 
 ```bash
 # ssd-dev.sh — resolve this drive's CURRENT /dev name. Never assume sda.
@@ -156,15 +160,15 @@ part=$(readlink -f "/dev/disk/by-partuuid/$PARTUUID" 2>/dev/null)
 
 三層 fallback 有它的道理：udev 的 symlink 在重新列舉後會慢半拍，而 `blkid` 不加 `-c /dev/null` 會去讀 `/etc/blkid.tab` 快取，回傳上一輪列舉的裝置節點。
 
-全面掃下來找到六處：`ssd-recover.sh`、`ssd-report.sh`、`ssd-linkwatch.sh`、`ssd-soak.sh`、`root-backup.sh`，還有降級開機時把 SSD 踢下 bus 的 `degraded-notify.service`。跟 port 路徑一樣，平常看不到，直到出事那天。
+全面掃下來找到六處：`ssd-recover.sh`、`ssd-report.sh`、`ssd-linkwatch.sh`、`ssd-soak.sh`、`root-backup.sh`，還有降級開機時把 SSD 踢下 bus 的 `degraded-notify.service`。跟 port 路徑一樣，平常看不出來，出事那天才會發現。
 
 ### 硬碟沒事，問題在還握著舊 mount 的行程
 
-這裡還冒出第二個獨立問題，跟裝置名稱無關：**復原腳本對自己影響範圍的認知過時了。**
+這裡還冒出第二個獨立問題，跟裝置名稱無關：**復原腳本還以為自己該管的只有那些，清單早就過時了。**
 
-`ssd-recover.sh` 寫在「把熱資料搬上 SSD」之前，所以它只知道要重新 bind `/var/lib/qbt`。後來 fstab 又加了三個 bind，它從來沒學到。硬碟回來了，資料還是不在服務找的地方。
+`ssd-recover.sh` 寫在「把熱資料搬上 SSD」之前，所以它只知道要重新 bind `/var/lib/qbt`。後來 fstab 又加了三個 bind，腳本一直沒跟著更新。硬碟是回來了，服務要找資料的位置還是空的。
 
-更麻煩的是：**在主機上重新掛載，救不回一個在斷線當下握著那個 mount 的行程。**
+更麻煩的是：**斷線當下正握著那個 mount 的行程，就算主機重新掛載了也救不回來。**
 
 ```
 docker (Home Assistant)
@@ -188,12 +192,12 @@ rootless podman 這條要照順序拆：`systemctl stop` → `loginctl terminate
 
 真正的教訓在於：**沒有退避（backoff）的復原階梯，會把一次性故障放大成持續性故障**，名字會變只是導火線。現在的行為：
 
-- 連續失敗 5 次後，每 10 次只做 1 次實體升級（`authorized` toggle／driver rebind）。便宜的重新掛載檢查每次都跑。
+- 連續失敗 5 次後，每 10 次才動用 1 次重手段（`authorized` toggle／driver rebind）。便宜的重新掛載檢查每次都跑。
 - `alert()` 限流 30 分鐘一則——真的死掉的硬碟不該整晚每 60 秒推一則通知。
 - 重啟相依服務限流 10 分鐘一輪，否則一個因為自己原因起不來的服務會變成 restart storm。
 
-還有三個 adversarial review 才抓到的真缺陷，值得單獨列出來，因為它們都屬於「編譯過、跑得動、什麼都不報」的那一類：
+另外有三個 bug 是做了 adversarial review 才抓到的，值得單獨列出來，因為它們都屬於「編譯過、跑得動、什麼都不報」的那一類：
 
 - **`flock` 要在 log rotation 之前拿。** 原本的順序是先 `exec >> "$LOG"` 再輪替，而輪替是 `mv`——stdout 已經指著舊 inode，這一 mv 就把它換掉，那次執行後面每一行都寫進已經 unlink 的空間。事後找不到，當下也不會報錯。
 - **`unbind`／`bind` 要走裝置自己的 `driver` symlink，不能寫死 `usb-storage`。** 這顆橋接器已經在 UAS 上好幾週，那一步一直在往不存在的路徑寫，默默什麼都沒做。
-- **找不到橋接器時，不要退回猜測的 port。** 原本寫 `|| echo /sys/bus/usb/devices/2-1`；那個插孔現在插著別的裝置，這個 fallback 唯一能做到的，就是踢掉一個無關的裝置，而 SSD 還是救不回來。直接跳過升級這步。
+- **找不到橋接器時，不要退回猜測的 port。** 原本寫 `|| echo /sys/bus/usb/devices/2-1`；那個插孔現在插著別的裝置，這個 fallback 只會把無關的裝置踢掉，SSD 照樣救不回來。這時直接跳過重置這一步。

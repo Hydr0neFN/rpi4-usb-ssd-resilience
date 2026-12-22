@@ -37,9 +37,13 @@ usb 2-1: UAS is ignored for this device, using usb-storage instead
 usb-storage 2-1:1.0: Quirks match for vid 0bda pid 9210: 800000
 ```
 
-and the `U1 failed` line stops appearing. Cost: sequential read drops to ~153 MB/s
-without command queuing. For bulk storage that is a fine trade; it is still several times
-an SD card.
+and the `U1 failed` line stops appearing. On the day I applied this, sequential read measured
+~153 MB/s. The next day's soak, still on bulk-only, read back at 291 MB/s, so treat 153 as one
+reading and not as the price of bulk-only.
+
+**Later:** on 2026-08-29 I removed the `:u` (IGNORE_UAS) quirk again. The drops had turned out to
+be the socket, and the bridge has run on UAS since. `usb-harden.sh` still adds all three
+parameters, so delete that line unless you want bulk-only.
 
 > **Order matters.** Apply the USB quirks only *after* root is off the SSD. If bulk-only
 > transport turns out to break your bridge while root still lives on it, the machine will
@@ -100,16 +104,17 @@ device.
 [`scripts/ssd-recover.sh`](../scripts/ssd-recover.sh), triggered by udev and by a 60 s
 backstop timer:
 
-1. Fast path — already mounted and writable, do nothing.
+1. Fast path — already mounted and writable: restore any missing bind, otherwise do nothing.
 2. Stale mount whose device vanished → stop the one service holding handles, then
    `umount -l`. **Not** `fuser -k -m`, which would take Docker and everything else with it.
-3. Up to 4 attempts of: SCSI rescan → `authorized` toggle → `usb-storage` unbind/rebind.
+3. Up to 4 attempts of: SCSI rescan → `authorized` toggle → driver unbind/rebind (through the
+   interface's own `driver` link, so it works on UAS too).
 4. Mount, then **verify it did not land read-only** and pass a write smoke test. Only if
    that fails, run `e2fsck -p`; refuse to mount and alert if it returns ≥ 2. Never
    auto-fsck a healthy disk, and never fsck a half-connected one on a hunch.
 5. Re-bind the data mount, restart the dependent service.
 
-Measured, hands-off, from a real disconnect:
+Measured, hands-off, in a disconnect test:
 
 ```
 20:07:20  --- trigger=udev ---
@@ -148,6 +153,9 @@ exit 1
 USBDEV=$(/usr/local/sbin/usbdev-rtl9210.sh) || USBDEV=/sys/bus/usb/devices/2-1
 USBIF="$(basename "$USBDEV"):1.0"      # for the usb-storage unbind/bind
 ```
+
+(This is how it looked in August. The `|| ...2-1` fallback was removed from `ssd-recover.sh` on
+2026-09-15, see the end of this page. `ssd-linkwatch.sh` still has it.)
 
 Worth auditing the rest of the setup for the same class of bug while you are there. Here
 the udev rules already keyed on `idVendor`/`idProduct`, `fstab` used `PARTUUID`, and the

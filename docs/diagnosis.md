@@ -4,8 +4,8 @@
 
 ## When the software fixes stop working
 
-Two weeks after the cutover the same host started dropping the disk again — this time
-with root safely on the SD card, every quirk above verified active, and the drive
+The night after the cutover (2026-08-27 to 28) the same host started dropping the disk again,
+this time with root safely on the SD card, every USB quirk verified active, and the drive
 completely idle. The alerts said "I/O error delta 12". That number tells you something
 is wrong and nothing about what.
 
@@ -44,10 +44,10 @@ integrity, not the power rail.
 Which also ranks the fixes. The other USB3 port is worth one try because it changes the
 connector contact, but it reuses the same controller and the same cable. **A USB 2.0 port
 is the real escalation**: USB2 does not use the SuperSpeed pairs at all and runs at
-480 Mb/s instead of 5 Gb/s, so it has orders of magnitude more signal margin. You trade
-~150 MB/s for ~40 MB/s. For a media or backup volume that is a bargain — here it turned a
-weekly 20 GB backup from 3 minutes into 10. If USB2 also drops, the enclosure is dead;
-replace it.
+480 Mb/s instead of 5 Gb/s, so it has far more signal margin. You trade ~150 MB/s for
+~40 MB/s. For a media or backup volume that is a bargain: my estimate here was that the weekly
+20 GB backup would go from about 3 minutes to 10. I never had to try it. If USB2 also drops,
+suspect the enclosure and replace it.
 
 One caveat on `-d sat`: an RTL9210B fronts both NVMe and SATA drives, and smartmontools
 guesses NVMe. If `-d sntrealtek`, `-d sntasmedia` and `-d auto` all fail with
@@ -84,6 +84,9 @@ Then a deliberate soak, because "no drops while idle" proves very little about a
 4 GiB written at 104 MB/s, read back at 291 MB/s, then a simultaneous read and write pass.
 The device number never moved, no new I/O errors, SSD peaked at 43 °C. The link holds
 under sustained load.
+
+It was not the last drop: there was one more on 2026-09-15, which is covered in
+[Recovery design and the bugs behind it](recovery.md).
 
 So the fault was the **socket contact and plug seating** — not the cable, not the bridge,
 not the drive. That is the least interesting of the possible answers and it was still worth
