@@ -2,7 +2,7 @@
 
 # Surviving a flaky USB SSD on a Raspberry Pi 4
 
-My network probe host crashed whenever the desk got bumped. The root filesystem sat on a USB SSD, so a momentary contact glitch took down the whole machine and the log of the glitch with it. Now root lives on the SD card and the Pi brings the SSD back by itself (22 s, hands-off, in a disconnect test). This repo is the scripts, and the story of the two times I was wrong about them.
+My network probe host crashed whenever the desk got bumped. The root filesystem sat on a USB SSD, so a momentary contact glitch took down the whole machine and the log of the glitch with it. Now root lives on the SD card and the Pi brings the SSD back by itself (22 s, hands-off, in a disconnect test). This repo holds the scripts and the diagnosis behind them.
 
 Hardware: RPi 4, DietPi on Debian 13, USB SSD behind a **Realtek RTL9210B-CG** (`0bda:9210`).
 
@@ -10,7 +10,7 @@ Hardware: RPi 4, DietPi on Debian 13, USB SSD behind a **Realtek RTL9210B-CG** (
 
 ## Root on the disk that falls off
 
-The obvious mistake was the layout. A wobbly connector should cost you a mount. With root on the SSD, every flicker was fatal. Three more things looked wrong at the time:
+The weak point was the layout. A wobbly connector should cost you a mount. With root on the SSD, every flicker was fatal. Three more things looked wrong at the time:
 
 - The bridge was on UAS with no quirks set, a combination with a reputation for stalls on the Pi 4.
 - Every boot logged `usb 2-1: enable of device-initiated U1 failed`, a USB3 link power management negotiation failing.
@@ -25,7 +25,7 @@ So I swapped the roles (2026-08-27): root on the SD card, the SSD a `nofail` dat
 Unbinding the device at the bus found three bugs that normal running never shows:
 
 1. **The bridge does not come back on its own.** It re-enumerates, loops on `reset SuperSpeed USB device` and no block device appears. A SCSI rescan does nothing. Toggling `authorized` 0 then 1 brought it back every time I tried.
-2. **The udev rule could never fire.** I triggered on `sda1`, which is exactly what recovery has to create. The rule now matches the bridge, on `add`, `bind` and `change`.
+2. **The udev rule could never fire.** Its trigger was `sda1`, the very device recovery has to create. The rule now matches the bridge, on `add`, `bind` and `change`.
 3. **systemd would have refused to help.** A flapping plug exceeds the default 5 starts in 10 s, so the unit needs `StartLimitIntervalSec=0` and the script takes `flock -n`.
 
 ## Power or data? SMART already knows
@@ -53,11 +53,11 @@ I moved the enclosure to the other USB3 port and fixed the Pi and the enclosure 
 | USB device number | walked 3 → 10 in five hours | stayed at 30 |
 | filesystem | journal replay on every drop | `clean`, `FS Error count 0` |
 
-A soak (4 GiB written at 104 MB/s, read at 291 MB/s, then both at once) passed, SSD peaking at 43 °C. The verdict was socket contact and plug seating. One more drop came on 2026-09-15, and that one hurt because of my own script. The full elimination is in [Diagnosis](docs/diagnosis.md).
+A soak (4 GiB written at 104 MB/s, read at 291 MB/s, then both at once) passed, SSD peaking at 43 °C. The verdict was socket contact and plug seating. One more drop came on 2026-09-15; a fault in the recovery script prolonged that outage. The full elimination is in [Diagnosis](docs/diagnosis.md).
 
 Two days after the cutover (2026-08-29) I also removed the UAS quirk: the drops had been the socket, not UAS, and the bridge has run on UAS since.
 
-## The day the recovery script was the fault
+## The five-hour outage: a hardcoded device name
 
 On 2026-09-15 the link dropped once. The disk was back in three seconds and healthy, but the old mount still held `sda`, so the SSD came back as **`sdb`**. `ssd-recover.sh` had `/dev/sda1` hardcoded, declared the disk dead and kept resetting the USB device (`authorized` toggle) from a 60 s timer for five hours. 129 failed recoveries, one success. The churn is what kept the drive from settling.
 
@@ -83,7 +83,7 @@ After 5 failures in a row, only 1 run in 10 touches the USB port. It logs to the
 - [`ssd-report.sh`](scripts/ssd-report.sh) is the on-demand report and a daily digest that stays silent on a clean day.
 - [`heartbeat.sh`](scripts/heartbeat.sh) pings something off the box, so silence itself is an alert.
 
-Why alerts are shaped like that (including a health check that disarmed my backup) is in [Monitoring that does not cry wolf](docs/monitoring.md).
+Why alerts are shaped like that (including a case where a health check disabled the backup) is in [Monitoring that does not cry wolf](docs/monitoring.md).
 
 ## Using it
 
