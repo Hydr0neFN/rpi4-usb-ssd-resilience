@@ -59,7 +59,7 @@ Two days after the cutover (2026-08-29) I also removed the UAS quirk: the drops 
 
 ## The day the recovery script was the fault
 
-On 2026-09-15 the link dropped once. The disk was back in three seconds and healthy, but the old mount still held `sda`, so the SSD came back as **`sdb`**. `ssd-recover.sh` had `/dev/sda1` hardcoded, declared the disk dead and power-cycled the USB port every 60 s for five hours. 129 failed recoveries, one success. The churn is what kept the drive from settling.
+On 2026-09-15 the link dropped once. The disk was back in three seconds and healthy, but the old mount still held `sda`, so the SSD came back as **`sdb`**. `ssd-recover.sh` had `/dev/sda1` hardcoded, declared the disk dead and kept resetting the USB device (`authorized` toggle) from a 60 s timer for five hours. 129 failed recoveries, one success. The churn is what kept the drive from settling.
 
 Two other things surfaced: the script only restored one of the four bind mounts, and containers kept a dead view of the old mount until restarted. The fix resolves the device by PARTUUID ([`ssd-dev.sh`](scripts/ssd-dev.sh)), restores every bind, restarts what was holding the mount, and backs off.
 
